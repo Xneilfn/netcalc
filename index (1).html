@@ -1,0 +1,710 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>NetCalc v2.4.1 — IPv4 / CIDR Калькулятор подсетей</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Fonts: Inter & JetBrains Mono -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Inter', 'sans-serif'],
+                        mono: ['JetBrains Mono', 'monospace'],
+                    },
+                    colors: {
+                        slate: {
+                            850: '#151e2e',
+                            900: '#0f172a',
+                            950: '#090d16',
+                        }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        body {
+            background-color: #0b1120;
+            color: #e2e8f0;
+        }
+        /* Аккуратный скроллбар для консоли */
+        ::-webkit-scrollbar {
+            width: 6px;
+            height: 6px;
+        }
+        ::-webkit-scrollbar-track {
+            background: #0f172a;
+        }
+        ::-webkit-scrollbar-thumb {
+            background: #334155;
+            border-radius: 3px;
+        }
+        ::-webkit-scrollbar-thumb:hover {
+            background: #475569;
+        }
+        .mono-num {
+            font-variant-numeric: tabular-nums;
+        }
+    </style>
+</head>
+<body class="min-h-screen flex flex-col font-sans antialiased selection:bg-sky-500/30 selection:text-sky-200">
+
+    <!-- Верхняя панель -->
+    <header class="border-b border-slate-800/80 bg-slate-900/70 backdrop-blur-md sticky top-0 z-20">
+        <div class="max-w-5xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between">
+            <div class="flex items-center gap-3">
+                <div class="w-7 h-7 rounded bg-sky-500/10 border border-sky-500/30 flex items-center justify-center text-sky-400">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M5 12h14M12 5l7 7-7 7"/>
+                    </svg>
+                </div>
+                <div class="flex items-baseline gap-2">
+                    <h1 class="font-semibold text-sm sm:text-base tracking-tight text-slate-100">NetCalc</h1>
+                    <span class="text-xs text-slate-500 font-mono">IPv4 / CIDR</span>
+                </div>
+            </div>
+
+            <div class="flex items-center gap-2">
+                <!-- Неприметная кнопка консоли -->
+                <button id="toggleConsoleBtn" type="button" title="Системная консоль / Логи (Esc — скрыть)"
+                    class="px-2.5 py-1.5 rounded-md text-xs font-mono text-slate-400 hover:text-slate-200 hover:bg-slate-800 border border-transparent hover:border-slate-700 transition flex items-center gap-1.5">
+                    <span class="text-slate-500">&gt;_</span>
+                    <span class="hidden sm:inline">Консоль</span>
+                </button>
+            </div>
+        </div>
+    </header>
+
+    <!-- Основной контент -->
+    <main class="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-6">
+
+        <!-- Форма ввода параметров сети -->
+        <section class="bg-slate-900 border border-slate-800 rounded-xl p-4 sm:p-6 shadow-sm">
+            <div class="flex flex-col sm:flex-row sm:items-end gap-4">
+                <div class="flex-1">
+                    <label for="ipInput" class="block text-xs font-medium text-slate-400 mb-1.5 uppercase tracking-wider">
+                        IPv4-адрес
+                    </label>
+                    <input type="text" id="ipInput" value="192.168.1.42" placeholder="например, 192.168.1.0"
+                        class="w-full bg-slate-950 border border-slate-700/80 focus:border-sky-500 focus:ring-1 focus:ring-sky-500 rounded-lg px-3.5 py-2.5 text-sm font-mono text-slate-100 placeholder-slate-600 outline-none transition">
+                </div>
+
+                <div class="w-full sm:w-56">
+                    <label for="cidrSelect" class="block text-xs font-medium text-slate-400 mb-1.5 uppercase tracking-wider">
+                        Маска подсети / CIDR
+                    </label>
+                    <select id="cidrSelect"
+                        class="w-full bg-slate-950 border border-slate-700/80 focus:border-sky-500 focus:ring-1 focus:ring-sky-500 rounded-lg px-3 py-2.5 text-sm font-mono text-slate-100 outline-none transition cursor-pointer">
+                        <!-- Заполняется через JS от /0 до /32 -->
+                    </select>
+                </div>
+
+                <button id="calcBtn" type="button"
+                    class="w-full sm:w-auto px-5 py-2.5 rounded-lg bg-sky-600 hover:bg-sky-500 active:bg-sky-700 text-white text-sm font-medium transition shadow-sm cursor-pointer">
+                    Рассчитать
+                </button>
+            </div>
+
+            <!-- Сообщение об ошибке ввода -->
+            <div id="errorBanner" class="hidden mt-3 text-xs font-mono text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-lg px-3 py-2">
+                Ошибка: введите корректный IPv4-адрес (четыре октета от 0 до 255).
+            </div>
+
+            <!-- Быстрые пресеты -->
+            <div class="mt-4 pt-4 border-t border-slate-800/80 flex flex-wrap items-center gap-2 text-xs">
+                <span class="text-slate-500 mr-1">Примеры:</span>
+                <button type="button" data-ip="192.168.1.0" data-cidr="24" class="preset-btn px-2 py-1 rounded bg-slate-800/70 hover:bg-slate-800 text-slate-300 font-mono border border-slate-700/60 transition">192.168.1.0/24</button>
+                <button type="button" data-ip="10.0.0.15" data-cidr="8" class="preset-btn px-2 py-1 rounded bg-slate-800/70 hover:bg-slate-800 text-slate-300 font-mono border border-slate-700/60 transition">10.0.0.15/8</button>
+                <button type="button" data-ip="172.16.40.1" data-cidr="20" class="preset-btn px-2 py-1 rounded bg-slate-800/70 hover:bg-slate-800 text-slate-300 font-mono border border-slate-700/60 transition">172.16.40.1/20</button>
+                <button type="button" data-ip="8.8.8.8" data-cidr="32" class="preset-btn px-2 py-1 rounded bg-slate-800/70 hover:bg-slate-800 text-slate-300 font-mono border border-slate-700/60 transition">8.8.8.8/32</button>
+            </div>
+        </section>
+
+        <!-- Результаты расчёта -->
+        <section class="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-sm">
+            <div class="px-4 sm:px-6 py-3.5 border-b border-slate-800 flex items-center justify-between bg-slate-900/90">
+                <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-400">Параметры подсети</h2>
+                <button id="copyAllBtn" type="button" class="text-xs font-mono text-slate-400 hover:text-sky-400 transition">
+                    Копировать сводку
+                </button>
+            </div>
+
+            <div class="overflow-x-auto">
+                <table class="w-full text-sm text-left border-collapse">
+                    <tbody class="divide-y divide-slate-800/80 font-mono mono-num" id="resultsTable">
+                        <tr class="hover:bg-slate-800/30 transition">
+                            <td class="py-3 px-4 sm:px-6 font-sans text-slate-400 w-48 sm:w-64">IP-адрес</td>
+                            <td class="py-3 px-4 sm:px-6 text-slate-100" id="resIp">—</td>
+                            <td class="py-3 px-4 sm:px-6 text-slate-500 text-xs hidden md:table-cell" id="resIpBin">—</td>
+                        </tr>
+                        <tr class="hover:bg-slate-800/30 transition">
+                            <td class="py-3 px-4 sm:px-6 font-sans text-slate-400">Маска подсети</td>
+                            <td class="py-3 px-4 sm:px-6 text-slate-100" id="resMask">—</td>
+                            <td class="py-3 px-4 sm:px-6 text-slate-500 text-xs hidden md:table-cell" id="resMaskBin">—</td>
+                        </tr>
+                        <tr class="hover:bg-slate-800/30 transition">
+                            <td class="py-3 px-4 sm:px-6 font-sans text-slate-400">Wildcard-маска</td>
+                            <td class="py-3 px-4 sm:px-6 text-slate-300" id="resWildcard">—</td>
+                            <td class="py-3 px-4 sm:px-6 text-slate-500 text-xs hidden md:table-cell" id="resWildcardBin">—</td>
+                        </tr>
+                        <tr class="hover:bg-slate-800/30 transition bg-slate-800/10">
+                            <td class="py-3 px-4 sm:px-6 font-sans text-slate-400">Адрес сети (Network)</td>
+                            <td class="py-3 px-4 sm:px-6 text-sky-400 font-medium" id="resNetwork">—</td>
+                            <td class="py-3 px-4 sm:px-6 text-slate-500 text-xs hidden md:table-cell" id="resNetworkBin">—</td>
+                        </tr>
+                        <tr class="hover:bg-slate-800/30 transition bg-slate-800/10">
+                            <td class="py-3 px-4 sm:px-6 font-sans text-slate-400">Широковещательный (Broadcast)</td>
+                            <td class="py-3 px-4 sm:px-6 text-amber-400/90 font-medium" id="resBroadcast">—</td>
+                            <td class="py-3 px-4 sm:px-6 text-slate-500 text-xs hidden md:table-cell" id="resBroadcastBin">—</td>
+                        </tr>
+                        <tr class="hover:bg-slate-800/30 transition">
+                            <td class="py-3 px-4 sm:px-6 font-sans text-slate-400">Диапазон хостов</td>
+                            <td class="py-3 px-4 sm:px-6 text-emerald-400" id="resHostRange" colspan="2">—</td>
+                        </tr>
+                        <tr class="hover:bg-slate-800/30 transition">
+                            <td class="py-3 px-4 sm:px-6 font-sans text-slate-400">Доступных хостов</td>
+                            <td class="py-3 px-4 sm:px-6 text-slate-100" id="resUsableHosts" colspan="2">—</td>
+                        </tr>
+                        <tr class="hover:bg-slate-800/30 transition">
+                            <td class="py-3 px-4 sm:px-6 font-sans text-slate-400">Всего адресов в подсети</td>
+                            <td class="py-3 px-4 sm:px-6 text-slate-300" id="resTotalHosts" colspan="2">—</td>
+                        </tr>
+                        <tr class="hover:bg-slate-800/30 transition">
+                            <td class="py-3 px-4 sm:px-6 font-sans text-slate-400">Класс сети / Тип адреса</td>
+                            <td class="py-3 px-4 sm:px-6 text-slate-200" id="resClassType" colspan="2">—</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <!-- Скрытая диагностическая консоль / терминал (обмен сообщениями) -->
+        <section id="diagConsole" class="hidden bg-slate-950 border border-slate-800 rounded-xl overflow-hidden shadow-lg transition-all">
+            <!-- Шапка терминала -->
+            <div class="px-4 py-2.5 bg-slate-900/90 border-b border-slate-800 flex items-center justify-between text-xs font-mono">
+                <div class="flex items-center gap-2 text-slate-400">
+                    <span class="w-2 h-2 rounded-full bg-emerald-500/80"></span>
+                    <span>netcalc-cli — диагностический буфер</span>
+                </div>
+                <div class="flex items-center gap-3">
+                    <button id="clearConsoleBtn" type="button" class="text-slate-500 hover:text-slate-300 transition">Очистить</button>
+                    <button id="closeConsoleBtn" type="button" class="text-slate-500 hover:text-slate-300 transition" title="Закрыть (Esc)">[Esc]</button>
+                </div>
+            </div>
+
+            <!-- История вывода терминала -->
+            <div id="consoleOutput" class="p-4 h-72 overflow-y-auto font-mono text-xs sm:text-sm space-y-3 text-slate-300 leading-relaxed">
+                <div class="text-slate-500">
+                    [sys] Локальная диагностическая сессия инициализирована.<br>
+                    [sys] Введите команду, заметку или запрос и нажмите Enter.
+                </div>
+            </div>
+
+            <!-- Поле ввода -->
+            <form id="consoleForm" class="border-t border-slate-800 bg-slate-900/60 px-3 sm:px-4 py-2.5 flex items-center gap-2">
+                <span class="font-mono text-xs text-sky-400 select-none">cli&gt;</span>
+                <input type="text" id="consoleInput" autocomplete="off" placeholder="Введите запрос..."
+                    class="flex-1 bg-transparent border-none outline-none text-xs sm:text-sm font-mono text-slate-100 placeholder-slate-600">
+                <button id="consoleSubmitBtn" type="submit"
+                    class="px-3 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-mono text-slate-200 transition">
+                    Выполнить
+                </button>
+            </form>
+        </section>
+
+    </main>
+
+    <!-- Футер с неприметным триггером на номере версии -->
+    <footer class="border-t border-slate-800/70 py-4 mt-auto">
+        <div class="max-w-5xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500 font-mono">
+            <div>NetCalc Utility — локальный расчёт IPv4 / CIDR</div>
+            <div class="flex items-center gap-4">
+                <button id="versionTrigger" type="button" class="hover:text-slate-300 transition cursor-pointer" title="Журнал / Консоль">
+                    v2.4.1
+                </button>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Уведомление (вместо alert) -->
+    <div id="toast" class="fixed bottom-5 right-5 z-50 hidden bg-slate-800 border border-slate-700 text-slate-100 text-xs font-mono px-4 py-2.5 rounded-lg shadow-xl">
+        Скопировано в буфер обмена
+    </div>
+
+    <script>
+        // ==========================================
+        // 1. ЛОГИКА IPv4 / CIDR КАЛЬКУЛЯТОРА
+        // ==========================================
+        const ipInput = document.getElementById('ipInput');
+        const cidrSelect = document.getElementById('cidrSelect');
+        const calcBtn = document.getElementById('calcBtn');
+        const errorBanner = document.getElementById('errorBanner');
+
+        // Заполняем выпадающий список CIDR от /0 до /32
+        function populateCidrSelect() {
+            for (let i = 0; i <= 32; i++) {
+                const mask = cidrToMask(i);
+                const opt = document.createElement('option');
+                opt.value = i;
+                opt.textContent = `/${i}  (${intToIp(mask)})`;
+                if (i === 24) opt.selected = true;
+                cidrSelect.appendChild(opt);
+            }
+        }
+
+        function isValidIp(ip) {
+            const parts = ip.trim().split('.');
+            if (parts.length !== 4) return false;
+            return parts.every(p => {
+                if (!/^\d+$/.test(p)) return false;
+                const num = Number(p);
+                return num >= 0 && num <= 255;
+            });
+        }
+
+        function ipToInt(ip) {
+            return ip.trim().split('.').reduce((acc, octet) => ((acc << 8) | Number(octet)) >>> 0, 0);
+        }
+
+        function intToIp(int) {
+            return [
+                (int >>> 24) & 255,
+                (int >>> 16) & 255,
+                (int >>> 8) & 255,
+                int & 255
+            ].join('.');
+        }
+
+        function intToBin(int) {
+            return [
+                ((int >>> 24) & 255).toString(2).padStart(8, '0'),
+                ((int >>> 16) & 255).toString(2).padStart(8, '0'),
+                ((int >>> 8) & 255).toString(2).padStart(8, '0'),
+                (int & 255).toString(2).padStart(8, '0')
+            ].join('.');
+        }
+
+        function cidrToMask(cidr) {
+            if (cidr === 0) return 0;
+            return (0xFFFFFFFF << (32 - cidr)) >>> 0;
+        }
+
+        function getIpClassAndType(ipInt) {
+            const first = (ipInt >>> 24) & 255;
+            const second = (ipInt >>> 16) & 255;
+
+            let netClass = 'E (экспериментальный)';
+            if (first >= 0 && first <= 127) netClass = 'Класс A';
+            else if (first >= 128 && first <= 191) netClass = 'Класс B';
+            else if (first >= 192 && first <= 223) netClass = 'Класс C';
+            else if (first >= 224 && first <= 239) netClass = 'Класс D (Multicast)';
+
+            let addrType = 'Публичный (Public)';
+            if (first === 10) {
+                addrType = 'Частный (Private RFC 1918)';
+            } else if (first === 172 && second >= 16 && second <= 31) {
+                addrType = 'Частный (Private RFC 1918)';
+            } else if (first === 192 && second === 168) {
+                addrType = 'Частный (Private RFC 1918)';
+            } else if (first === 127) {
+                addrType = 'Локальная петля (Loopback)';
+            } else if (first === 169 && second === 254) {
+                addrType = 'Link-Local (APIPA)';
+            } else if (first === 100 && second >= 64 && second <= 127) {
+                addrType = 'CGNAT (RFC 6598)';
+            } else if (first >= 224 && first <= 239) {
+                addrType = 'Групповой (Multicast)';
+            } else if (first === 0) {
+                addrType = 'Текущая сеть';
+            }
+
+            return `${netClass} · ${addrType}`;
+        }
+
+        function calculate() {
+            const ipStr = ipInput.value.trim();
+            const cidr = parseInt(cidrSelect.value, 10);
+
+            if (!isValidIp(ipStr)) {
+                errorBanner.classList.remove('hidden');
+                return;
+            }
+            errorBanner.classList.add('hidden');
+
+            const ipInt = ipToInt(ipStr);
+            const maskInt = cidrToMask(cidr);
+            const wildcardInt = (~maskInt) >>> 0;
+            const networkInt = (ipInt & maskInt) >>> 0;
+            const broadcastInt = (networkInt | wildcardInt) >>> 0;
+
+            const totalHosts = Math.pow(2, 32 - cidr);
+            let usableHosts = 0;
+            let hostRange = '—';
+
+            if (cidr === 32) {
+                usableHosts = 1;
+                hostRange = `${intToIp(networkInt)} (единственный хост)`;
+            } else if (cidr === 31) {
+                usableHosts = 2;
+                hostRange = `${intToIp(networkInt)} — ${intToIp(broadcastInt)} (RFC 3021 Point-to-Point)`;
+            } else {
+                usableHosts = totalHosts - 2;
+                hostRange = `${intToIp((networkInt + 1) >>> 0)} — ${intToIp((broadcastInt - 1) >>> 0)}`;
+            }
+
+            document.getElementById('resIp').textContent = `${intToIp(ipInt)} /${cidr}`;
+            document.getElementById('resIpBin').textContent = intToBin(ipInt);
+
+            document.getElementById('resMask').textContent = intToIp(maskInt);
+            document.getElementById('resMaskBin').textContent = intToBin(maskInt);
+
+            document.getElementById('resWildcard').textContent = intToIp(wildcardInt);
+            document.getElementById('resWildcardBin').textContent = intToBin(wildcardInt);
+
+            document.getElementById('resNetwork').textContent = `${intToIp(networkInt)}/${cidr}`;
+            document.getElementById('resNetworkBin').textContent = intToBin(networkInt);
+
+            document.getElementById('resBroadcast').textContent = intToIp(broadcastInt);
+            document.getElementById('resBroadcastBin').textContent = intToBin(broadcastInt);
+
+            document.getElementById('resHostRange').textContent = hostRange;
+            document.getElementById('resUsableHosts').textContent = usableHosts.toLocaleString('ru-RU');
+            document.getElementById('resTotalHosts').textContent = totalHosts.toLocaleString('ru-RU');
+            document.getElementById('resClassType').textContent = getIpClassAndType(ipInt);
+        }
+
+        // Копирование сводки (без navigator.clipboard для совместимости)
+        function showToast(msg) {
+            const toast = document.getElementById('toast');
+            toast.textContent = msg;
+            toast.classList.remove('hidden');
+            setTimeout(() => toast.classList.add('hidden'), 2200);
+        }
+
+        document.getElementById('copyAllBtn').addEventListener('click', () => {
+            const summary = [
+                `IP-адрес: ${document.getElementById('resIp').textContent}`,
+                `Маска: ${document.getElementById('resMask').textContent}`,
+                `Wildcard: ${document.getElementById('resWildcard').textContent}`,
+                `Сеть: ${document.getElementById('resNetwork').textContent}`,
+                `Broadcast: ${document.getElementById('resBroadcast').textContent}`,
+                `Диапазон хостов: ${document.getElementById('resHostRange').textContent}`,
+                `Доступно хостов: ${document.getElementById('resUsableHosts').textContent}`,
+                `Тип: ${document.getElementById('resClassType').textContent}`
+            ].join('\n');
+
+            const ta = document.createElement('textarea');
+            ta.value = summary;
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            document.body.removeChild(ta);
+            showToast('Сводка скопирована');
+        });
+
+        // Пресеты
+        document.querySelectorAll('.preset-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                ipInput.value = btn.dataset.ip;
+                cidrSelect.value = btn.dataset.cidr;
+                calculate();
+            });
+        });
+
+        ipInput.addEventListener('input', calculate);
+        cidrSelect.addEventListener('change', calculate);
+        calcBtn.addEventListener('click', calculate);
+
+        // ==========================================
+        // 2. СКРЫТАЯ КОНСОЛЬ / ОБМЕН СООБЩЕНИЯМИ
+        // ==========================================
+        const diagConsole = document.getElementById('diagConsole');
+        const toggleConsoleBtn = document.getElementById('toggleConsoleBtn');
+        const versionTrigger = document.getElementById('versionTrigger');
+        const closeConsoleBtn = document.getElementById('closeConsoleBtn');
+        const clearConsoleBtn = document.getElementById('clearConsoleBtn');
+        const consoleForm = document.getElementById('consoleForm');
+        const consoleInput = document.getElementById('consoleInput');
+        const consoleOutput = document.getElementById('consoleOutput');
+        const consoleSubmitBtn = document.getElementById('consoleSubmitBtn');
+
+        function toggleConsole(forceState) {
+            const shouldShow = typeof forceState === 'boolean'
+                ? forceState
+                : diagConsole.classList.contains('hidden');
+
+            if (shouldShow) {
+                diagConsole.classList.remove('hidden');
+                versionTrigger.textContent = 'v2.4.1';
+                setTimeout(() => {
+                    consoleInput.focus();
+                    diagConsole.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                }, 50);
+            } else {
+                diagConsole.classList.add('hidden');
+            }
+        }
+
+        toggleConsoleBtn.addEventListener('click', () => toggleConsole());
+        versionTrigger.addEventListener('click', () => toggleConsole());
+        closeConsoleBtn.addEventListener('click', () => toggleConsole(false));
+
+        // Закрытие по Esc
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && !diagConsole.classList.contains('hidden')) {
+                toggleConsole(false);
+            }
+        });
+
+        // Очистка вывода консоли
+        clearConsoleBtn.addEventListener('click', () => {
+            consoleOutput.innerHTML = `<div class="text-slate-500">[sys] Буфер очищен.</div>`;
+        });
+
+        function appendLine(role, text, isError = false) {
+            const div = document.createElement('div');
+            div.className = 'whitespace-pre-wrap break-words';
+
+            if (role === 'user') {
+                div.innerHTML = `<span class="text-sky-400 select-none">cli&gt; </span><span class="text-slate-100"></span>`;
+                div.querySelector('span:last-child').textContent = text;
+            } else if (role === 'sys') {
+                div.className += isError ? ' text-rose-400' : ' text-slate-400';
+                div.textContent = text;
+            } else {
+                div.className += ' text-emerald-300/90 pl-2 border-l border-slate-700';
+                div.textContent = text;
+            }
+
+            consoleOutput.appendChild(div);
+            consoleOutput.scrollTop = consoleOutput.scrollHeight;
+            return div;
+        }
+
+        // Обмен сообщениями через Cloudflare Worker + Durable Objects.
+        // На сервер передаются только AES-GCM-зашифрованные данные.
+        const RELAY_WS_URL = 'wss://netcalc-relay.egorgg106.workers.dev';
+        const myId = crypto.randomUUID();
+        const seen = new Set();
+        const pendingAcks = new Map();
+        let session = null; // { topic, key, socket }
+
+        const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
+        const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+        const hex = buf => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+
+        async function deriveSession(phrase) {
+            if (!window.crypto || !crypto.subtle) throw new Error('нужен https');
+            const enc = new TextEncoder();
+            const material = await crypto.subtle.importKey('raw', enc.encode(phrase), 'PBKDF2', false, ['deriveBits', 'deriveKey']);
+            const pbkdf2 = salt => ({ name: 'PBKDF2', salt: enc.encode(salt), iterations: 150000, hash: 'SHA-256' });
+            const topic = 'nc' + hex(await crypto.subtle.deriveBits(pbkdf2('nc-topic'), material, 128));
+            const key = await crypto.subtle.deriveKey(pbkdf2('nc-key'), material, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+            return { topic, key };
+        }
+
+        async function seal(obj) {
+            const iv = crypto.getRandomValues(new Uint8Array(12));
+            const data = new TextEncoder().encode(JSON.stringify(obj));
+            const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, session.key, data);
+            const out = new Uint8Array(12 + ct.byteLength);
+            out.set(iv);
+            out.set(new Uint8Array(ct), 12);
+            return b64(out);
+        }
+
+        async function unseal(text) {
+            const raw = unb64(text);
+            const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.slice(0, 12) }, session.key, raw.slice(12));
+            return JSON.parse(new TextDecoder().decode(pt));
+        }
+
+        function rejectPendingAcks(socket, reason) {
+            for (const [clientId, pending] of pendingAcks) {
+                if (pending.socket === socket) {
+                    clearTimeout(pending.timer);
+                    pendingAcks.delete(clientId);
+                    pending.reject(new Error(reason));
+                }
+            }
+        }
+
+        function leaveSession() {
+            const oldSession = session;
+            session = null;
+            if (oldSession?.socket) {
+                rejectPendingAcks(oldSession.socket, 'соединение закрыто');
+                try { oldSession.socket.close(1000, 'Client left room'); } catch (err) { /* уже закрыто */ }
+            }
+        }
+
+        async function joinSession(phrase) {
+            leaveSession();
+            const { topic, key } = await deriveSession(phrase);
+            seen.clear();
+
+            const socket = new WebSocket(`${RELAY_WS_URL}/room/${topic}`);
+            const activeSession = { topic, key, socket };
+            session = activeSession;
+
+            socket.addEventListener('open', () => {
+                if (session !== activeSession) return;
+                appendLine('sys', '[sys] канал открыт');
+            });
+
+            socket.addEventListener('message', async (event) => {
+                if (session !== activeSession) return;
+
+                let packet;
+                try { packet = JSON.parse(event.data); } catch (err) { return; }
+
+                if (packet.event === 'ack' && packet.clientId) {
+                    const pending = pendingAcks.get(packet.clientId);
+                    if (pending && pending.socket === socket) {
+                        clearTimeout(pending.timer);
+                        pendingAcks.delete(packet.clientId);
+                        pending.resolve();
+                    }
+                    return;
+                }
+
+                if (packet.event === 'error') {
+                    const message = packet.error === 'rate_limited'
+                        ? 'слишком частая отправка; попробуй через несколько секунд'
+                        : `ошибка сервера: ${packet.error || 'unknown'}`;
+                    if (packet.clientId && pendingAcks.has(packet.clientId)) {
+                        const pending = pendingAcks.get(packet.clientId);
+                        clearTimeout(pending.timer);
+                        pendingAcks.delete(packet.clientId);
+                        pending.reject(new Error(message));
+                    } else {
+                        appendLine('sys', `[err] ${message}`, true);
+                    }
+                    return;
+                }
+
+                if (packet.event !== 'message' || !packet.id || seen.has(packet.id)) return;
+                seen.add(packet.id);
+                try {
+                    const m = await unseal(packet.message);
+                    if (m.i === myId) return;
+                    appendLine('bot', m.t);
+                    if (diagConsole.classList.contains('hidden')) versionTrigger.textContent = 'v2.4.1 ·';
+                } catch (err) {
+                    // Сообщения из других комнат или повреждённые пакеты пропускаем.
+                }
+            });
+
+            socket.addEventListener('error', () => {
+                if (session === activeSession) {
+                    appendLine('sys', '[err] ошибка WebSocket: проверь адрес Worker и настройку Durable Object', true);
+                }
+            });
+
+            socket.addEventListener('close', (event) => {
+                rejectPendingAcks(socket, 'соединение с сервером закрыто');
+                if (session === activeSession) {
+                    session = null;
+                    appendLine('sys', `[sys] соединение закрыто (${event.code || 'без кода'})`);
+                }
+            });
+        }
+
+        function splitByUtf8Bytes(text, maxBytes = 2800) {
+            const encoder = new TextEncoder();
+            const chunks = [];
+            let chunk = '';
+            let chunkBytes = 0;
+
+            // Не разрезаем Unicode-символы и суррогатные пары.
+            for (const char of text) {
+                const charBytes = encoder.encode(char).length;
+                if (chunk && chunkBytes + charBytes > maxBytes) {
+                    chunks.push(chunk);
+                    chunk = '';
+                    chunkBytes = 0;
+                }
+                chunk += char;
+                chunkBytes += charBytes;
+            }
+            if (chunk) chunks.push(chunk);
+            return chunks;
+        }
+
+        function sendEncrypted(body) {
+            if (!session || session.socket.readyState !== WebSocket.OPEN) {
+                return Promise.reject(new Error('нет активного соединения; используй /join'));
+            }
+
+            const socket = session.socket;
+            const clientId = crypto.randomUUID();
+
+            return new Promise((resolve, reject) => {
+                const timer = setTimeout(() => {
+                    pendingAcks.delete(clientId);
+                    reject(new Error('сервер не подтвердил отправку за 10 секунд'));
+                }, 10000);
+
+                pendingAcks.set(clientId, { socket, resolve, reject, timer });
+                try {
+                    socket.send(JSON.stringify({ type: 'publish', clientId, payload: body }));
+                } catch (error) {
+                    clearTimeout(timer);
+                    pendingAcks.delete(clientId);
+                    reject(error);
+                }
+            });
+        }
+
+        async function sendText(text) {
+            if (!session || session.socket.readyState !== WebSocket.OPEN) {
+                throw new Error('нет активного соединения: введи /join <фраза>');
+            }
+
+            for (const part of splitByUtf8Bytes(text)) {
+                const body = await seal({ i: myId, t: part });
+                await sendEncrypted(body);
+            }
+        }
+
+        consoleForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const query = consoleInput.value.trim();
+            if (!query) return;
+            consoleInput.value = '';
+
+            if (query.startsWith('/')) {
+                const [cmd, ...rest] = query.split(/\s+/);
+                const arg = rest.join(' ').trim();
+                if (cmd === '/join') {
+                    if (arg.length < 16) { appendLine('sys', '[err] фраза короче 16 символов', true); return; }
+                    try { await joinSession(arg); appendLine('sys', '[sys] подключение...'); }
+                    catch (err) { appendLine('sys', '[err] ' + err.message, true); }
+                } else if (cmd === '/leave') {
+                    leaveSession();
+                    appendLine('sys', '[sys] отключено');
+                } else {
+                    appendLine('sys', '[err] неизвестная команда', true);
+                }
+                return;
+            }
+
+            if (!session) { appendLine('sys', '[err] нет подключения: /join <фраза>', true); return; }
+            appendLine('user', query);
+            try { await sendText(query); }
+            catch (err) { appendLine('sys', `[err] не отправлено (${err.message})`, true); }
+        });
+
+        // Инициализация
+        populateCidrSelect();
+        calculate();
+    </script>
+</body>
+</html>
