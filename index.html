@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>NetCalc v2.4.1 — IPv4 / CIDR Калькулятор подсетей</title>
+    <title>NetCalc v2.5.0 — IPv4 / CIDR Калькулятор подсетей</title>
     <!-- Tailwind CSS -->
     <script src="https://cdn.tailwindcss.com"></script>
     <!-- Fonts: Inter & JetBrains Mono -->
@@ -210,11 +210,18 @@
             <!-- Поле ввода -->
             <form id="consoleForm" class="border-t border-slate-800 bg-slate-900/60 px-3 sm:px-4 py-2.5 flex items-center gap-2">
                 <span class="font-mono text-xs text-sky-400 select-none">cli&gt;</span>
-                <input type="text" id="consoleInput" autocomplete="off" placeholder="Введите запрос..."
-                    class="flex-1 bg-transparent border-none outline-none text-xs sm:text-sm font-mono text-slate-100 placeholder-slate-600">
+                <input type="file" id="fileInput" class="hidden">
+                <button id="attachFileBtn" type="button" title="Передать файл напрямую через WebRTC (до 50 МБ)" aria-label="Передать файл напрямую через WebRTC"
+                    class="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 transition">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.2-9.19a4 4 0 0 1 5.65 5.66l-9.2 9.19a2 2 0 0 1-2.82-2.83l8.48-8.48" />
+                    </svg>
+                </button>
+                <input type="text" id="consoleInput" autocomplete="off" placeholder="Введите сообщение..."
+                    class="flex-1 min-w-0 bg-transparent border-none outline-none text-xs sm:text-sm font-mono text-slate-100 placeholder-slate-600">
                 <button id="consoleSubmitBtn" type="submit"
                     class="px-3 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-mono text-slate-200 transition">
-                    Выполнить
+                    Отправить
                 </button>
             </form>
         </section>
@@ -227,7 +234,7 @@
             <div>NetCalc Utility — локальный расчёт IPv4 / CIDR</div>
             <div class="flex items-center gap-4">
                 <button id="versionTrigger" type="button" class="hover:text-slate-300 transition cursor-pointer" title="Журнал / Консоль">
-                    v2.4.1
+                    v2.5.0
                 </button>
             </div>
         </div>
@@ -442,7 +449,7 @@
 
             if (shouldShow) {
                 diagConsole.classList.remove('hidden');
-                versionTrigger.textContent = 'v2.4.1';
+                versionTrigger.textContent = 'v2.5.0';
                 setTimeout(() => {
                     consoleInput.focus();
                     diagConsole.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -488,20 +495,26 @@
             return div;
         }
 
-        // Обмен сообщениями через Cloudflare Worker + Durable Objects.
-        // На сервер передаются только AES-GCM-зашифрованные данные.
+        // Чат через Cloudflare Worker + Durable Objects.
+        // Файлы шифруются AES-GCM в браузере и передаются напрямую по WebRTC DataChannel.
+        // Worker видит только чат-шифротекст и сигнализацию WebRTC (SDP/ICE), но не файлы.
         const RELAY_WS_URL = 'wss://netcalc-relay.egorgg106.workers.dev';
+        const MAX_FILE_BYTES = 50 * 1024 * 1024; // 50 MiB исходного файла.
+        const FILE_CHUNK_BYTES = 16 * 1024;      // Небольшие фрагменты для надёжной отправки через DataChannel.
+        const DATA_CHANNEL_HIGH_WATER = 1024 * 1024;
+        const attachFileBtn = document.getElementById('attachFileBtn');
+        const fileInput = document.getElementById('fileInput');
         const myId = crypto.randomUUID();
         const seen = new Set();
         const pendingAcks = new Map();
-        let session = null; // { topic, key, socket }
+        let session = null; // { topic, key, socket, peers, pendingFileAcks, fileSending }
 
         const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
         const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
         const hex = buf => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
 
         async function deriveSession(phrase) {
-            if (!window.crypto || !crypto.subtle) throw new Error('нужен https');
+            if (!window.crypto || !crypto.subtle) throw new Error('нужен HTTPS');
             const enc = new TextEncoder();
             const material = await crypto.subtle.importKey('raw', enc.encode(phrase), 'PBKDF2', false, ['deriveBits', 'deriveKey']);
             const pbkdf2 = salt => ({ name: 'PBKDF2', salt: enc.encode(salt), iterations: 150000, hash: 'SHA-256' });
@@ -510,19 +523,21 @@
             return { topic, key };
         }
 
-        async function seal(obj) {
+        async function seal(obj, targetSession = session) {
+            if (!targetSession) throw new Error('нет активной комнаты');
             const iv = crypto.getRandomValues(new Uint8Array(12));
             const data = new TextEncoder().encode(JSON.stringify(obj));
-            const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, session.key, data);
+            const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, targetSession.key, data);
             const out = new Uint8Array(12 + ct.byteLength);
             out.set(iv);
             out.set(new Uint8Array(ct), 12);
             return b64(out);
         }
 
-        async function unseal(text) {
+        async function unseal(text, targetSession = session) {
+            if (!targetSession) throw new Error('нет активной комнаты');
             const raw = unb64(text);
-            const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.slice(0, 12) }, session.key, raw.slice(12));
+            const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.slice(0, 12) }, targetSession.key, raw.slice(12));
             return JSON.parse(new TextDecoder().decode(pt));
         }
 
@@ -536,12 +551,184 @@
             }
         }
 
+        function rejectPendingFileAcks(targetSession, reason) {
+            for (const [fileId, pending] of targetSession.pendingFileAcks || []) {
+                clearTimeout(pending.timer);
+                targetSession.pendingFileAcks.delete(fileId);
+                pending.reject(new Error(reason));
+            }
+        }
+
+        function closePeerConnections(targetSession) {
+            if (!targetSession?.peers) return;
+            for (const peer of targetSession.peers.values()) {
+                try { peer.channel?.close(); } catch (err) { /* already closed */ }
+                try { peer.pc.close(); } catch (err) { /* already closed */ }
+            }
+            targetSession.peers.clear();
+        }
+
         function leaveSession() {
             const oldSession = session;
             session = null;
-            if (oldSession?.socket) {
-                rejectPendingAcks(oldSession.socket, 'соединение закрыто');
-                try { oldSession.socket.close(1000, 'Client left room'); } catch (err) { /* уже закрыто */ }
+            if (oldSession) {
+                rejectPendingFileAcks(oldSession, 'комната отключена');
+                closePeerConnections(oldSession);
+                if (oldSession.socket) {
+                    rejectPendingAcks(oldSession.socket, 'соединение закрыто');
+                    try { oldSession.socket.close(1000, 'Client left room'); } catch (err) { /* уже закрыто */ }
+                }
+            }
+        }
+
+        function sendSignal(targetSession, peerId, signal) {
+            if (!targetSession || targetSession !== session || targetSession.socket.readyState !== WebSocket.OPEN) {
+                throw new Error('соединение с сервером сигнализации закрыто');
+            }
+            targetSession.socket.send(JSON.stringify({ type: 'signal', from: myId, to: peerId, signal }));
+        }
+
+        function bindDataChannel(targetSession, peer, channel) {
+            if (peer.channel && peer.channel !== channel && peer.channel.readyState !== 'closed') {
+                try { channel.close(); } catch (err) { /* ignore duplicate channel */ }
+                return;
+            }
+
+            peer.channel = channel;
+            channel.binaryType = 'arraybuffer';
+            channel.bufferedAmountLowThreshold = 256 * 1024;
+            peer.messageQueue = Promise.resolve();
+
+            channel.addEventListener('open', () => {
+                if (session === targetSession) {
+                    appendLine('sys', `[sys] прямое P2P-соединение установлено: ${peer.peerId.slice(0, 8)}`);
+                }
+            });
+
+            channel.addEventListener('message', (event) => {
+                // Обрабатываем события строго по порядку: заголовок файла, фрагменты, завершение.
+                peer.messageQueue = peer.messageQueue
+                    .then(() => handleDataChannelMessage(targetSession, peer, event.data))
+                    .catch((error) => {
+                        peer.incomingFile = null;
+                        if (session === targetSession) appendLine('sys', `[err] ошибка передачи файла: ${error.message}`, true);
+                    });
+            });
+
+            channel.addEventListener('close', () => {
+                if (session === targetSession) appendLine('sys', `[sys] P2P-канал закрыт: ${peer.peerId.slice(0, 8)}`);
+            });
+
+            channel.addEventListener('error', () => {
+                if (session === targetSession) appendLine('sys', `[err] ошибка P2P-канала: ${peer.peerId.slice(0, 8)}`, true);
+            });
+        }
+
+        function getOrCreatePeer(targetSession, peerId) {
+            let peer = targetSession.peers.get(peerId);
+            if (peer) return peer;
+
+            const pc = new RTCPeerConnection({
+                iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+            });
+
+            peer = {
+                peerId,
+                pc,
+                channel: null,
+                pendingCandidates: [],
+                offerStarted: false,
+                incomingFile: null,
+                messageQueue: Promise.resolve()
+            };
+            targetSession.peers.set(peerId, peer);
+
+            pc.addEventListener('icecandidate', (event) => {
+                if (!event.candidate || session !== targetSession) return;
+                try {
+                    sendSignal(targetSession, peerId, { type: 'candidate', candidate: event.candidate.toJSON() });
+                } catch (error) {
+                    appendLine('sys', `[err] не удалось передать ICE-кандидат: ${error.message}`, true);
+                }
+            });
+
+            pc.addEventListener('datachannel', (event) => bindDataChannel(targetSession, peer, event.channel));
+
+            pc.addEventListener('connectionstatechange', () => {
+                if (session !== targetSession) return;
+                if (pc.connectionState === 'failed') {
+                    appendLine('sys', `[err] WebRTC не смог соединить устройства ${peerId.slice(0, 8)}. Возможно, сети требуют TURN-сервер.`, true);
+                }
+            });
+
+            return peer;
+        }
+
+        async function startPeerOffer(targetSession, peer) {
+            if (peer.offerStarted || session !== targetSession || peer.pc.signalingState !== 'stable') return;
+            peer.offerStarted = true;
+            try {
+                const channel = peer.pc.createDataChannel('netcalc-files', { ordered: true });
+                bindDataChannel(targetSession, peer, channel);
+                const offer = await peer.pc.createOffer();
+                await peer.pc.setLocalDescription(offer);
+                sendSignal(targetSession, peer.peerId, {
+                    type: 'description',
+                    description: { type: peer.pc.localDescription.type, sdp: peer.pc.localDescription.sdp }
+                });
+            } catch (error) {
+                appendLine('sys', `[err] не удалось начать WebRTC-соединение: ${error.message}`, true);
+            }
+        }
+
+        function handlePeerJoined(targetSession, peerId) {
+            if (!CLIENT_ID_IS_VALID(peerId) || peerId === myId || session !== targetSession) return;
+            const peer = getOrCreatePeer(targetSession, peerId);
+            // Для каждой пары ровно одна сторона создаёт offer — это исключает glare.
+            if (myId < peerId) void startPeerOffer(targetSession, peer);
+        }
+
+        function CLIENT_ID_IS_VALID(value) {
+            return typeof value === 'string' && /^[a-f0-9-]{36}$/i.test(value);
+        }
+
+        async function flushPendingCandidates(peer) {
+            if (!peer.pc.remoteDescription) return;
+            const pending = peer.pendingCandidates.splice(0);
+            for (const candidate of pending) {
+                try { await peer.pc.addIceCandidate(candidate); }
+                catch (error) { appendLine('sys', `[err] ICE-кандидат отклонён: ${error.message}`, true); }
+            }
+        }
+
+        async function handleIncomingSignal(targetSession, from, signal) {
+            if (session !== targetSession || !CLIENT_ID_IS_VALID(from) || from === myId) return;
+            const peer = getOrCreatePeer(targetSession, from);
+
+            if (signal?.type === 'description') {
+                const description = signal.description;
+                if (!description || !['offer', 'answer'].includes(description.type) || typeof description.sdp !== 'string') return;
+                await peer.pc.setRemoteDescription(description);
+                await flushPendingCandidates(peer);
+
+                if (description.type === 'offer') {
+                    const answer = await peer.pc.createAnswer();
+                    await peer.pc.setLocalDescription(answer);
+                    sendSignal(targetSession, from, {
+                        type: 'description',
+                        description: { type: peer.pc.localDescription.type, sdp: peer.pc.localDescription.sdp }
+                    });
+                }
+                return;
+            }
+
+            if (signal?.type === 'candidate' && signal.candidate) {
+                if (peer.pc.remoteDescription) {
+                    try { await peer.pc.addIceCandidate(signal.candidate); }
+                    catch (error) { appendLine('sys', `[err] ICE-кандидат отклонён: ${error.message}`, true); }
+                } else {
+                    peer.pendingCandidates.push(signal.candidate);
+                }
             }
         }
 
@@ -551,12 +738,21 @@
             seen.clear();
 
             const socket = new WebSocket(`${RELAY_WS_URL}/room/${topic}`);
-            const activeSession = { topic, key, socket };
+            const activeSession = {
+                topic,
+                key,
+                socket,
+                peers: new Map(),
+                pendingFileAcks: new Map(),
+                fileSending: false
+            };
             session = activeSession;
 
             socket.addEventListener('open', () => {
                 if (session !== activeSession) return;
                 appendLine('sys', '[sys] канал открыт');
+                appendLine('sys', '[sys] файлы передаются напрямую между браузерами; оба участника должны быть онлайн');
+                socket.send(JSON.stringify({ type: 'hello', clientId: myId }));
             });
 
             socket.addEventListener('message', async (event) => {
@@ -564,6 +760,42 @@
 
                 let packet;
                 try { packet = JSON.parse(event.data); } catch (err) { return; }
+
+                if (packet.event === 'presence' && Array.isArray(packet.peers)) {
+                    packet.peers.forEach((peerId) => handlePeerJoined(activeSession, peerId));
+                    if (packet.peers.length === 0) appendLine('sys', '[sys] ты один в комнате; ожидаю второго участника');
+                    return;
+                }
+
+                if (packet.event === 'peer-joined') {
+                    handlePeerJoined(activeSession, packet.peerId);
+                    return;
+                }
+
+                if (packet.event === 'peer-left') {
+                    const peer = activeSession.peers.get(packet.peerId);
+                    if (peer) {
+                        try { peer.channel?.close(); } catch (err) { /* ignore */ }
+                        try { peer.pc.close(); } catch (err) { /* ignore */ }
+                        activeSession.peers.delete(packet.peerId);
+                        appendLine('sys', `[sys] участник ${String(packet.peerId).slice(0, 8)} отключился`);
+                        for (const [fileId, pending] of activeSession.pendingFileAcks) {
+                            if (pending.expected.has(packet.peerId) && !pending.received.has(packet.peerId)) {
+                                clearTimeout(pending.timer);
+                                activeSession.pendingFileAcks.delete(fileId);
+                                pending.reject(new Error('получатель отключился до завершения передачи'));
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                if (packet.event === 'signal') {
+                    handleIncomingSignal(activeSession, packet.from, packet.signal).catch((error) => {
+                        appendLine('sys', `[err] ошибка согласования WebRTC: ${error.message}`, true);
+                    });
+                    return;
+                }
 
                 if (packet.event === 'ack' && packet.clientId) {
                     const pending = pendingAcks.get(packet.clientId);
@@ -576,9 +808,14 @@
                 }
 
                 if (packet.event === 'error') {
-                    const message = packet.error === 'rate_limited'
-                        ? 'слишком частая отправка; попробуй через несколько секунд'
-                        : `ошибка сервера: ${packet.error || 'unknown'}`;
+                    const messages = {
+                        rate_limited: 'слишком частая отправка; попробуй через несколько секунд',
+                        peer_not_found: 'участник уже отключился; подключись к комнате заново',
+                        hello_required: 'сервер ещё не зарегистрировал соединение; попробуй повторить',
+                        invalid_signal: 'сервер отклонил сообщение WebRTC-сигнализации',
+                        signal_delivery_failed: 'не удалось доставить сигнал другому участнику'
+                    };
+                    const message = messages[packet.error] || `ошибка сервера: ${packet.error || 'unknown'}`;
                     if (packet.clientId && pendingAcks.has(packet.clientId)) {
                         const pending = pendingAcks.get(packet.clientId);
                         clearTimeout(pending.timer);
@@ -593,10 +830,14 @@
                 if (packet.event !== 'message' || !packet.id || seen.has(packet.id)) return;
                 seen.add(packet.id);
                 try {
-                    const m = await unseal(packet.message);
+                    const m = await unseal(packet.message, activeSession);
                     if (m.i === myId) return;
-                    appendLine('bot', m.t);
-                    if (diagConsole.classList.contains('hidden')) versionTrigger.textContent = 'v2.4.1 ·';
+                    if (typeof m.t === 'string') {
+                        appendLine('bot', m.t);
+                    } else {
+                        return;
+                    }
+                    if (diagConsole.classList.contains('hidden')) versionTrigger.textContent = 'v2.5.0 ·';
                 } catch (err) {
                     // Сообщения из других комнат или повреждённые пакеты пропускаем.
                 }
@@ -611,6 +852,8 @@
             socket.addEventListener('close', (event) => {
                 rejectPendingAcks(socket, 'соединение с сервером закрыто');
                 if (session === activeSession) {
+                    rejectPendingFileAcks(activeSession, 'соединение с сервером закрыто');
+                    closePeerConnections(activeSession);
                     session = null;
                     appendLine('sys', `[sys] соединение закрыто (${event.code || 'без кода'})`);
                 }
@@ -622,8 +865,6 @@
             const chunks = [];
             let chunk = '';
             let chunkBytes = 0;
-
-            // Не разрезаем Unicode-символы и суррогатные пары.
             for (const char of text) {
                 const charBytes = encoder.encode(char).length;
                 if (chunk && chunkBytes + charBytes > maxBytes) {
@@ -638,14 +879,13 @@
             return chunks;
         }
 
-        function sendEncrypted(body) {
-            if (!session || session.socket.readyState !== WebSocket.OPEN) {
+        function sendEncrypted(body, targetSession = session) {
+            if (!targetSession || targetSession !== session || targetSession.socket.readyState !== WebSocket.OPEN) {
                 return Promise.reject(new Error('нет активного соединения; используй /join'));
             }
 
-            const socket = session.socket;
+            const socket = targetSession.socket;
             const clientId = crypto.randomUUID();
-
             return new Promise((resolve, reject) => {
                 const timer = setTimeout(() => {
                     pendingAcks.delete(clientId);
@@ -667,12 +907,326 @@
             if (!session || session.socket.readyState !== WebSocket.OPEN) {
                 throw new Error('нет активного соединения: введи /join <фраза>');
             }
-
+            const activeSession = session;
             for (const part of splitByUtf8Bytes(text)) {
-                const body = await seal({ i: myId, t: part });
-                await sendEncrypted(body);
+                const body = await seal({ i: myId, t: part }, activeSession);
+                await sendEncrypted(body, activeSession);
             }
         }
+
+        function formatFileSize(bytes) {
+            if (bytes < 1024) return `${bytes} Б`;
+            if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} КБ`;
+            return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
+        }
+
+        function safeFileName(name) {
+            return String(name || 'file.bin')
+                .replace(/[\\/:*?"<>|\x00-\x1F]/g, '_')
+                .slice(0, 180) || 'file.bin';
+        }
+
+        function isValidFileMetadata(file) {
+            return Boolean(
+                file &&
+                typeof file.id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(file.id) &&
+                typeof file.name === 'string' && file.name.length > 0 && file.name.length <= 180 &&
+                Number.isInteger(file.size) && file.size >= 0 && file.size <= MAX_FILE_BYTES &&
+                typeof file.iv === 'string' && /^[A-Za-z0-9+/]{16}$/.test(file.iv) &&
+                typeof file.type === 'string' && file.type.length <= 120
+            );
+        }
+
+        function appendFileCard(role, file, blob) {
+            const wrapper = document.createElement('div');
+            wrapper.className = 'flex flex-col gap-1';
+
+            const sender = document.createElement('div');
+            sender.className = role === 'user'
+                ? 'font-mono text-xs text-sky-400 select-none'
+                : 'font-mono text-xs text-emerald-300/90';
+            sender.textContent = role === 'user' ? 'cli>' : 'peer';
+            wrapper.appendChild(sender);
+
+            const card = document.createElement('div');
+            card.className = 'max-w-full sm:max-w-md flex items-center gap-3 rounded-lg border border-slate-700 bg-slate-900/80 px-3 py-3';
+
+            const icon = document.createElement('div');
+            icon.className = 'w-9 h-9 shrink-0 rounded-md bg-slate-800 flex items-center justify-center text-sky-400';
+            icon.innerHTML = '<svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path stroke-linecap="round" stroke-linejoin="round" d="M14 2v6h6M8 13h8M8 17h5"/></svg>';
+            card.appendChild(icon);
+
+            const details = document.createElement('div');
+            details.className = 'min-w-0 flex-1';
+            const name = document.createElement('div');
+            name.className = 'text-sm text-slate-100 font-medium break-all';
+            name.textContent = safeFileName(file.name);
+            const size = document.createElement('div');
+            size.className = 'text-xs text-slate-500 font-mono';
+            size.textContent = `${formatFileSize(file.size)} · получен напрямую`;
+            details.append(name, size);
+            card.appendChild(details);
+
+            const downloadBtn = document.createElement('button');
+            downloadBtn.type = 'button';
+            downloadBtn.className = 'shrink-0 px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium transition';
+            downloadBtn.textContent = 'Скачать';
+            downloadBtn.addEventListener('click', () => {
+                const objectUrl = URL.createObjectURL(blob);
+                const link = document.createElement('a');
+                link.href = objectUrl;
+                link.download = safeFileName(file.name);
+                document.body.appendChild(link);
+                link.click();
+                link.remove();
+                setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+            });
+            card.appendChild(downloadBtn);
+
+            wrapper.appendChild(card);
+            consoleOutput.appendChild(wrapper);
+            consoleOutput.scrollTop = consoleOutput.scrollHeight;
+        }
+
+        function createFileAckWaiter(targetSession, fileId, peerIds, timeoutMs = 60_000) {
+            return new Promise((resolve, reject) => {
+                const timer = setTimeout(() => {
+                    targetSession.pendingFileAcks.delete(fileId);
+                    reject(new Error('не все получатели подтвердили приём за 60 секунд'));
+                }, timeoutMs);
+                targetSession.pendingFileAcks.set(fileId, {
+                    expected: new Set(peerIds),
+                    received: new Set(),
+                    timer,
+                    resolve,
+                    reject
+                });
+            });
+        }
+
+        async function waitForDataChannel(peer, targetSession, timeoutMs = 30_000) {
+            const started = Date.now();
+            while (Date.now() - started < timeoutMs) {
+                if (session !== targetSession) throw new Error('комната отключена');
+                if (peer.channel?.readyState === 'open') return peer.channel;
+                if (peer.pc.connectionState === 'failed' || peer.pc.connectionState === 'closed') {
+                    throw new Error(`нет P2P-соединения с ${peer.peerId.slice(0, 8)}`);
+                }
+                await new Promise((resolve) => setTimeout(resolve, 100));
+            }
+            throw new Error(`не удалось установить прямое соединение с ${peer.peerId.slice(0, 8)} за 30 секунд`);
+        }
+
+        async function sendEncryptedFileToPeer(channel, metadata, encrypted, metadataCipher, metadataIv, targetSession) {
+            if (session !== targetSession || channel.readyState !== 'open') throw new Error('P2P-канал закрыт');
+
+            channel.send(JSON.stringify({
+                kind: 'file-start',
+                id: metadata.id,
+                metadataIv: metadataIv,
+                metadata: metadataCipher,
+                encryptedSize: encrypted.byteLength
+            }));
+
+            for (let offset = 0; offset < encrypted.byteLength; offset += FILE_CHUNK_BYTES) {
+                if (session !== targetSession || channel.readyState !== 'open') throw new Error('соединение оборвалось во время отправки');
+                while (channel.bufferedAmount > DATA_CHANNEL_HIGH_WATER) {
+                    if (session !== targetSession || channel.readyState !== 'open') throw new Error('P2P-канал закрыт');
+                    await new Promise((resolve) => setTimeout(resolve, 20));
+                }
+                channel.send(encrypted.slice(offset, Math.min(offset + FILE_CHUNK_BYTES, encrypted.byteLength)));
+            }
+
+            channel.send(JSON.stringify({ kind: 'file-end', id: metadata.id }));
+        }
+
+        async function handleDataChannelMessage(targetSession, peer, data) {
+            if (session !== targetSession) return;
+
+            if (typeof data === 'string') {
+                let packet;
+                try { packet = JSON.parse(data); } catch (err) { return; }
+
+                if (packet.kind === 'file-start') {
+                    if (peer.incomingFile) throw new Error('получен новый файл до завершения предыдущего');
+                    if (
+                        typeof packet.id !== 'string' ||
+                        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(packet.id) ||
+                        typeof packet.metadataIv !== 'string' || !/^[A-Za-z0-9+/]{16}$/.test(packet.metadataIv) ||
+                        typeof packet.metadata !== 'string' || packet.metadata.length > 4096 ||
+                        !Number.isInteger(packet.encryptedSize) || packet.encryptedSize < 16 || packet.encryptedSize > MAX_FILE_BYTES + 16
+                    ) throw new Error('некорректный заголовок файла');
+
+                    const metadataPlain = await crypto.subtle.decrypt(
+                        { name: 'AES-GCM', iv: unb64(packet.metadataIv) },
+                        targetSession.key,
+                        unb64(packet.metadata)
+                    );
+                    const metadata = JSON.parse(new TextDecoder().decode(metadataPlain));
+                    if (!isValidFileMetadata(metadata) || metadata.id !== packet.id || packet.encryptedSize !== metadata.size + 16) {
+                        throw new Error('метаданные файла не прошли проверку');
+                    }
+                    peer.incomingFile = {
+                        metadata,
+                        encryptedSize: packet.encryptedSize,
+                        chunks: [],
+                        receivedBytes: 0
+                    };
+                    appendLine('sys', `[sys] получаю файл ${safeFileName(metadata.name)} (${formatFileSize(metadata.size)}) напрямую от участника`);
+                    return;
+                }
+
+                if (packet.kind === 'file-end') {
+                    const incoming = peer.incomingFile;
+                    if (!incoming || incoming.metadata.id !== packet.id) throw new Error('получен некорректный маркер завершения файла');
+                    await finishIncomingFile(targetSession, peer, incoming);
+                    return;
+                }
+
+                if (packet.kind === 'file-received') {
+                    const pending = targetSession.pendingFileAcks.get(packet.id);
+                    if (pending && pending.expected.has(peer.peerId)) {
+                        pending.received.add(peer.peerId);
+                        if ([...pending.expected].every((id) => pending.received.has(id))) {
+                            clearTimeout(pending.timer);
+                            targetSession.pendingFileAcks.delete(packet.id);
+                            pending.resolve();
+                        }
+                    }
+                    return;
+                }
+                return;
+            }
+
+            const incoming = peer.incomingFile;
+            if (!incoming) throw new Error('получен блок данных без заголовка файла');
+            const chunk = data instanceof ArrayBuffer ? data : (data instanceof Blob ? await data.arrayBuffer() : null);
+            if (!chunk || incoming.receivedBytes + chunk.byteLength > incoming.encryptedSize) {
+                throw new Error('размер передаваемых данных превышает объявленный');
+            }
+            incoming.chunks.push(new Uint8Array(chunk));
+            incoming.receivedBytes += chunk.byteLength;
+        }
+
+        async function finishIncomingFile(targetSession, peer, incoming) {
+            if (incoming.receivedBytes !== incoming.encryptedSize) {
+                peer.incomingFile = null;
+                throw new Error('файл получен не полностью');
+            }
+
+            const encrypted = new Uint8Array(incoming.encryptedSize);
+            let offset = 0;
+            for (const chunk of incoming.chunks) {
+                encrypted.set(chunk, offset);
+                offset += chunk.byteLength;
+            }
+
+            const plaintext = await crypto.subtle.decrypt(
+                { name: 'AES-GCM', iv: unb64(incoming.metadata.iv) },
+                targetSession.key,
+                encrypted
+            );
+            if (plaintext.byteLength !== incoming.metadata.size) {
+                peer.incomingFile = null;
+                throw new Error('расшифрованный размер файла не совпадает');
+            }
+
+            const blob = new Blob([plaintext], { type: incoming.metadata.type || 'application/octet-stream' });
+            appendFileCard('bot', incoming.metadata, blob);
+            peer.incomingFile = null;
+            if (peer.channel?.readyState === 'open') {
+                try { peer.channel.send(JSON.stringify({ kind: 'file-received', id: incoming.metadata.id })); }
+                catch (error) { appendLine('sys', '[err] файл расшифрован, но подтверждение доставки не отправлено', true); }
+            }
+            appendLine('sys', `[sys] файл ${safeFileName(incoming.metadata.name)} получен и проверен AES-GCM`);
+        }
+
+        async function sendFile(file) {
+            if (!session || session.socket.readyState !== WebSocket.OPEN) {
+                throw new Error('сначала подключись к комнате через /join');
+            }
+            if (file.size > MAX_FILE_BYTES) {
+                throw new Error(`файл больше лимита 50 МБ (${formatFileSize(file.size)})`);
+            }
+
+            const activeSession = session;
+            if (activeSession.fileSending) throw new Error('дождись завершения текущей отправки файла');
+            const peers = [...activeSession.peers.values()];
+            if (!peers.length) throw new Error('в комнате нет других подключённых пользователей');
+            activeSession.fileSending = true;
+
+            try {
+                appendLine('sys', `[sys] шифрование файла ${safeFileName(file.name)} (${formatFileSize(file.size)})`);
+                const fileIv = crypto.getRandomValues(new Uint8Array(12));
+                const plaintext = await file.arrayBuffer();
+                const encrypted = await crypto.subtle.encrypt(
+                    { name: 'AES-GCM', iv: fileIv },
+                    activeSession.key,
+                    plaintext
+                );
+                if (session !== activeSession) throw new Error('комната отключена; отправка отменена');
+
+                const metadata = {
+                    id: crypto.randomUUID(),
+                    name: safeFileName(file.name),
+                    type: (file.type || 'application/octet-stream').slice(0, 120),
+                    size: file.size,
+                    iv: b64(fileIv)
+                };
+                const metadataIv = crypto.getRandomValues(new Uint8Array(12));
+                const metadataCipherBuffer = await crypto.subtle.encrypt(
+                    { name: 'AES-GCM', iv: metadataIv },
+                    activeSession.key,
+                    new TextEncoder().encode(JSON.stringify(metadata))
+                );
+                const metadataCipher = b64(metadataCipherBuffer);
+
+                const readyPeers = [];
+                for (const peer of peers) {
+                    const channel = await waitForDataChannel(peer, activeSession);
+                    readyPeers.push({ peer, channel });
+                }
+
+                const ackTimeoutMs = Math.max(60_000, Math.min(30 * 60_000, Math.ceil(file.size / (32 * 1024) * 1000) + 60_000));
+                const ackPromise = createFileAckWaiter(activeSession, metadata.id, readyPeers.map(({ peer }) => peer.peerId), ackTimeoutMs);
+                try {
+                    await Promise.all(readyPeers.map(({ channel }) =>
+                        sendEncryptedFileToPeer(channel, metadata, encrypted, metadataCipher, b64(metadataIv), activeSession)
+                    ));
+                    await ackPromise;
+                } catch (error) {
+                    const pending = activeSession.pendingFileAcks.get(metadata.id);
+                    if (pending) {
+                        clearTimeout(pending.timer);
+                        activeSession.pendingFileAcks.delete(metadata.id);
+                    }
+                    throw error;
+                }
+
+                appendLine('sys', `[sys] файл ${safeFileName(file.name)} доставлен ${readyPeers.length} участнику(ам); сервер его не хранит`);
+            } finally {
+                activeSession.fileSending = false;
+            }
+        }
+
+        attachFileBtn.addEventListener('click', () => {
+            if (!session || session.socket.readyState !== WebSocket.OPEN) {
+                appendLine('sys', '[err] сначала подключись к комнате через /join', true);
+                return;
+            }
+            fileInput.click();
+        });
+
+        fileInput.addEventListener('change', async () => {
+            const file = fileInput.files && fileInput.files[0];
+            fileInput.value = '';
+            if (!file) return;
+            try {
+                await sendFile(file);
+            } catch (error) {
+                appendLine('sys', `[err] файл не отправлен: ${error.message}`, true);
+            }
+        });
 
         consoleForm.addEventListener('submit', async (e) => {
             e.preventDefault();
