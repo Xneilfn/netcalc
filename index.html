@@ -488,15 +488,13 @@
             return div;
         }
 
-        // Обмен сообщениями через ntfy.sh: текст шифруется на устройстве (AES-GCM),
-        // тема и ключ выводятся из общей фразы, в коде страницы секретов нет
-        const RELAY = 'https://ntfy.sh';
-        // Вставь сюда адрес своего Cloudflare Worker (без завершающего слеша).
-        // Пример: https://netcalc-relay.ТВОЙ-АККАУНТ.workers.dev/publish
-        const PUBLISHER_URL = 'https://netcalc-relay.egorgg106.workers.dev/publish';
-        const myId = Math.random().toString(36).slice(2, 10);
+        // Обмен сообщениями через Cloudflare Worker + Durable Objects.
+        // На сервер передаются только AES-GCM-зашифрованные данные.
+        const RELAY_WS_URL = 'wss://netcalc-relay.egorgg106.workers.dev';
+        const myId = crypto.randomUUID();
         const seen = new Set();
-        let session = null; // { topic, key, es }
+        const pendingAcks = new Map();
+        let session = null; // { topic, key, socket }
 
         const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
         const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
@@ -528,32 +526,95 @@
             return JSON.parse(new TextDecoder().decode(pt));
         }
 
+        function rejectPendingAcks(socket, reason) {
+            for (const [clientId, pending] of pendingAcks) {
+                if (pending.socket === socket) {
+                    clearTimeout(pending.timer);
+                    pendingAcks.delete(clientId);
+                    pending.reject(new Error(reason));
+                }
+            }
+        }
+
         function leaveSession() {
-            if (session) session.es.close();
+            const oldSession = session;
             session = null;
+            if (oldSession?.socket) {
+                rejectPendingAcks(oldSession.socket, 'соединение закрыто');
+                try { oldSession.socket.close(1000, 'Client left room'); } catch (err) { /* уже закрыто */ }
+            }
         }
 
         async function joinSession(phrase) {
             leaveSession();
             const { topic, key } = await deriveSession(phrase);
-            const es = new EventSource(`${RELAY}/${topic}/sse?since=10m`);
-            session = { topic, key, es };
-            let opened = false;
-            es.onopen = () => {
-                if (!opened) { opened = true; appendLine('sys', '[sys] канал открыт'); }
-            };
-            es.onmessage = async (e) => {
-                let ev;
-                try { ev = JSON.parse(e.data); } catch (err) { return; }
-                if (ev.event !== 'message' || seen.has(ev.id)) return;
-                seen.add(ev.id);
+            seen.clear();
+
+            const socket = new WebSocket(`${RELAY_WS_URL}/room/${topic}`);
+            const activeSession = { topic, key, socket };
+            session = activeSession;
+
+            socket.addEventListener('open', () => {
+                if (session !== activeSession) return;
+                appendLine('sys', '[sys] канал открыт');
+            });
+
+            socket.addEventListener('message', async (event) => {
+                if (session !== activeSession) return;
+
+                let packet;
+                try { packet = JSON.parse(event.data); } catch (err) { return; }
+
+                if (packet.event === 'ack' && packet.clientId) {
+                    const pending = pendingAcks.get(packet.clientId);
+                    if (pending && pending.socket === socket) {
+                        clearTimeout(pending.timer);
+                        pendingAcks.delete(packet.clientId);
+                        pending.resolve();
+                    }
+                    return;
+                }
+
+                if (packet.event === 'error') {
+                    const message = packet.error === 'rate_limited'
+                        ? 'слишком частая отправка; попробуй через несколько секунд'
+                        : `ошибка сервера: ${packet.error || 'unknown'}`;
+                    if (packet.clientId && pendingAcks.has(packet.clientId)) {
+                        const pending = pendingAcks.get(packet.clientId);
+                        clearTimeout(pending.timer);
+                        pendingAcks.delete(packet.clientId);
+                        pending.reject(new Error(message));
+                    } else {
+                        appendLine('sys', `[err] ${message}`, true);
+                    }
+                    return;
+                }
+
+                if (packet.event !== 'message' || !packet.id || seen.has(packet.id)) return;
+                seen.add(packet.id);
                 try {
-                    const m = await unseal(ev.message);
+                    const m = await unseal(packet.message);
                     if (m.i === myId) return;
                     appendLine('bot', m.t);
                     if (diagConsole.classList.contains('hidden')) versionTrigger.textContent = 'v2.4.1 ·';
-                } catch (err) { /* чужие или повреждённые сообщения пропускаем */ }
-            };
+                } catch (err) {
+                    // Сообщения из других комнат или повреждённые пакеты пропускаем.
+                }
+            });
+
+            socket.addEventListener('error', () => {
+                if (session === activeSession) {
+                    appendLine('sys', '[err] ошибка WebSocket: проверь адрес Worker и настройку Durable Object', true);
+                }
+            });
+
+            socket.addEventListener('close', (event) => {
+                rejectPendingAcks(socket, 'соединение с сервером закрыто');
+                if (session === activeSession) {
+                    session = null;
+                    appendLine('sys', `[sys] соединение закрыто (${event.code || 'без кода'})`);
+                }
+            });
         }
 
         function splitByUtf8Bytes(text, maxBytes = 2800) {
@@ -562,7 +623,7 @@
             let chunk = '';
             let chunkBytes = 0;
 
-            // Разбиваем по Unicode-символам, чтобы не разрезать суррогатные пары.
+            // Не разрезаем Unicode-символы и суррогатные пары.
             for (const char of text) {
                 const charBytes = encoder.encode(char).length;
                 if (chunk && chunkBytes + charBytes > maxBytes) {
@@ -577,31 +638,39 @@
             return chunks;
         }
 
-        async function sendText(text) {
-            if (!PUBLISHER_URL || PUBLISHER_URL.includes('YOUR-WORKER-NAME')) {
-                throw new Error('не указан адрес Cloudflare Worker в PUBLISHER_URL');
+        function sendEncrypted(body) {
+            if (!session || session.socket.readyState !== WebSocket.OPEN) {
+                return Promise.reject(new Error('нет активного соединения; используй /join'));
             }
-            if (!session) throw new Error('нет активного подключения');
 
-            // После шифрования и Base64-кодирования каждый фрагмент остаётся меньше лимита ntfy.
+            const socket = session.socket;
+            const clientId = crypto.randomUUID();
+
+            return new Promise((resolve, reject) => {
+                const timer = setTimeout(() => {
+                    pendingAcks.delete(clientId);
+                    reject(new Error('сервер не подтвердил отправку за 10 секунд'));
+                }, 10000);
+
+                pendingAcks.set(clientId, { socket, resolve, reject, timer });
+                try {
+                    socket.send(JSON.stringify({ type: 'publish', clientId, payload: body }));
+                } catch (error) {
+                    clearTimeout(timer);
+                    pendingAcks.delete(clientId);
+                    reject(error);
+                }
+            });
+        }
+
+        async function sendText(text) {
+            if (!session || session.socket.readyState !== WebSocket.OPEN) {
+                throw new Error('нет активного соединения: введи /join <фраза>');
+            }
+
             for (const part of splitByUtf8Bytes(text)) {
                 const body = await seal({ i: myId, t: part });
-                const r = await fetch(`${PUBLISHER_URL}/${session.topic}`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
-                    body
-                });
-
-                if (!r.ok) {
-                    let detail = '';
-                    try {
-                        const result = await r.json();
-                        detail = result.error || result.detail || '';
-                    } catch (err) {
-                        // Ответ может быть не в JSON.
-                    }
-                    throw new Error(detail || `Worker HTTP ${r.status}`);
-                }
+                await sendEncrypted(body);
             }
         }
 
